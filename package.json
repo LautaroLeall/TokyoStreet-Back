@@ -1,0 +1,19 @@
+{
+  "name": "tokyo-street-back",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Suite integral de tests de Backend (PostgreSQL real PGlite + RLS + 22 RPCs + Edge Function + Auditoría de Contrato) para Tokyo Street — 3.ª Edición",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:static": "vitest run tests/01_static_and_contract.test.js",
+    "test:security": "vitest run tests/02_security_rls_and_grants.test.js",
+    "test:rpcs": "vitest run tests/03_participant_and_stand_rpcs.test.js tests/04_winners_cap_and_org_rpcs.test.js",
+    "test:edge": "vitest run tests/05_edge_function_admin_users.test.js"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.15",
+    "vitest": "^4.1.12"
+  }
+}
