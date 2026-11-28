@@ -4,6 +4,24 @@ Registro cronológico de inicialización, migraciones SQL, políticas de segurid
 
 ---
 
+## [2026-11-20] — Puesta en Producción Real (Supabase São Paulo), 0% Datos Mockeados y Analítica en Vivo
+
+- **Infraestructura de Producción (`South America — São Paulo · sa-east-1`)**:
+  - Vinculación definitiva de `Backend/.env` (gitignored) y `supabase/config.toml` al proyecto `eppbynkygdbjqtrvnxyh` (`https://eppbynkygdbjqtrvnxyh.supabase.co`) y al dominio productivo en Vercel (`https://tokyo-street-3va.vercel.app`).
+  - Eliminación definitiva de `supabase/seed.sql`: la base arranca limpia (`0 stands`, `0 participantes`, `0 ganadores`, `0 visitas`) para crear todo desde `/org`.
+- **Nuevas Reglas de Negocio y Analítica en Tiempo Real**:
+  - **Tabla `public.site_visits` + RPC `track_site_visit`** (`0001`, `0002`, `0004`, `0005`): contador real de ingresos por canal (`instagram`, `whatsapp`, `share`, `direct`) y por sección (`home`, `entradas`, `concursos`, `stands`, `invitados`, `pasaporte`, `panel_stand`, `panel_org`), consultado en tiempo real dentro de `org_get_dashboard()`.
+  - **Soporte hasta 500 stands:** actualización de `stands.number`, `org_upsert_stand`, `org_import_stands` y la Edge Function `admin-create-stand-users` para soportar más de 70 puestos (rango `1..500`), agregando `access_email` en `org_list_stands()` y soporte `custom_password` en la Edge Function.
+  - **Cierre automático al alcanzar el cupo real:** `_credit_stamp` y `org_mark_delivered` contabilizan contra `prize_cap` únicamente a los ganadores confirmados/entregados (`status = 'delivered'`). Al validar el último premio disponible en `/org`, el servidor cambia automáticamente `event_settings.game_status = 'closed'` y lo comunica en tiempo real a `/stand` vía `stand_check_token` y `stand_get_summary`.
+  - **Validaciones estrictas en servidor (`0002`, `0003`, `0004`, `0005`):** validación de nombre real (≥ 2 palabras, solo letras), DNI (7–9 dígitos sin secuencias falsas) y WhatsApp argentino en `register_participant`; diferenciación exacta entre `code_expired` e `invalid_code` en `stand_credit_by_code`; bloqueo de generación de PIN y acreditación cuando el usuario ya completó 15 sellos (`passport_already_complete`) o se completó el cupo (`prize_cap_reached`); limpieza automática de `qr_tokens` y `numeric_codes` al cerrar el juego; columna `stands.access_password` restringida solo a `org`; y permisos explícitos de `service_role` para la Edge Function `admin-create-stand-users`.
+- **Correcciones SQL Críticas en `20261109000004_org_functions.sql` y Verificación en Vivo**:
+  - Corregido error PostgreSQL `42803` (agregado anidado en `org_list_stands`) mediante subconsulta `from (...) sub`.
+  - Corregido `limit/offset` fuera de `jsonb_agg` en `org_list_tokens` y `org_list_winners`.
+  - Cambiado `org_verify_ticket` de `stable` a `volatile` para permitir su llamada a `_audit()`.
+  - **Smoke test en producción verificado:** las 5 migraciones ejecutadas en `eppbynkygdbjqtrvnxyh`, `get_public_status` `200 OK`, `anonymous_users: true`, RLS bloqueando acceso directo en tablas y Edge Function `admin-create-stand-users` operando en `sa-east-1` (`~87 ms`).
+
+---
+
 ## [2026-11-15] — Modularización y Simplificación Integral de Migraciones SQL (< 300 líneas por archivo)
 
 - **División Modular por Dominio de Negocio (`supabase/migrations/`)**:
@@ -50,3 +68,16 @@ Registro cronológico de inicialización, migraciones SQL, políticas de segurid
 
 - **Separación de repositorios**: Inicialización limpia de `Backend/` (`https://github.com/LautaroLeall/TokyoStreet-Back.git`, rama `LautyGod`) independiente de `Frontend/`.
 - **Blindaje de secretos y CLI (`supabase/config.toml`)**: Exclusión estricta de `.env*` en `.gitignore`, habilitación de `enable_anonymous_sign_ins = true` y desactivación de `enable_signup` libre para cuentas de staff.
+
+---
+
+## [2026-11-21] — Suite Integral de Tests Automatizados del Backend (PostgreSQL Real + RLS + Edge Function)
+
+- **Entorno aislado de PostgreSQL real (`@electric-sql/pglite` + `pgcrypto` + `vitest`)**:
+  - Creación de `package.json`, `vitest.config.mjs` y `tests/helpers/pgTestHarness.js` que levanta un PostgreSQL real en memoria, crea el esquema `auth`/`extensions` y los roles `anon`/`authenticated`/`service_role`, y aplica verbatim las 5 migraciones oficiales sin tocar producción ni requerir Docker.
+- **5 suites completas (`30/30` tests en verde en ~6 s)**:
+  - `01_static_and_contract.test.js`: auditoría de 11 tablas con `ENABLE/FORCE RLS`, `set search_path` en cada `SECURITY DEFINER`, revocación de los 10 helpers internos, grants de `service_role`, no exposición de `access_password` y verificación 1-a-1 de todas las RPCs llamadas por `Frontend/src/services/`.
+  - `02_security_rls_and_grants.test.js`: verificación real de `42501 permission denied` en acceso directo a las 11 tablas y 10 helpers, bloqueo por rol (`anon`, `participante`, `stand`, `org`), permisos de `service_role` y constraints SQL.
+  - `03_participant_and_stand_rpcs.test.js`: cobertura integral de `track_site_visit`, `get_public_status`, `register_participant`, `recover_session` (normalización WhatsApp + rate limit), `get_my_passport`, `participant_generate_code`, `stand_generate_qr` (SHA-256, `too_fast`, `superseded`), `stand_check_token`, `redeem_qr` (idempotencia + anti-fraude), `stand_credit_by_code` (rate limit) y `stand_get_summary`.
+  - `04_winners_cap_and_org_rpcs.test.js`: cobertura de las 11 RPCs `org_*`, escenario de 1 ganador (`prize_cap = 1`, bloqueo post-15/15, autocierre y revocación masiva de QRs/PINs), escenario de 2 ganadores con 3 finalistas compitiendo en Mesa, protección contra baja de cupo (`cap_below_issued_tickets`) y métricas completas de `org_get_dashboard`.
+  - `05_edge_function_admin_users.test.js`: ejecución real de `supabase/functions/admin-create-stand-users/index.ts` contra PGlite `service_role` validando CORS `OPTIONS`, `500 missing_env_vars`, `401`, `403`, `provision_batch` (alta, `custom_password`, filtro `only_active` / `stand_numbers`), `revoke_access` y re-aprovisionamiento con sincronización de `stands.access_password` y `audit_log`.
