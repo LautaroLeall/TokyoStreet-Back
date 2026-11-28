@@ -8,25 +8,52 @@
 -- 1. Dashboard general de métricas en tiempo real para la organización
 create or replace function public.org_get_dashboard() returns jsonb
 language plpgsql stable security definer set search_path = public as $$
+declare
+  v_set       public.event_settings;
+  v_delivered int;
 begin
   perform public._require_org();
+  select * into v_set from public.event_settings where id = 1;
+  select count(*)::int into v_delivered from public.winners where status = 'delivered';
 
   return jsonb_build_object(
     'ok', true,
     'participants',      (select count(*)::int from public.participants),
     'stamps',            (select count(*)::int from public.stamps),
+    'total_stands',      (select count(*)::int from public.stands),
     'active_stands',     (select count(*)::int from public.stands where status = 'active'),
     'completed',         (select count(*)::int from public.participants where completed_at is not null),
     'tickets_pending',   (select count(*)::int from public.winners where status = 'pending'),
-    'tickets_delivered', (select count(*)::int from public.winners where status = 'delivered'),
-    'prize_cap',         (select prize_cap from public.event_settings where id = 1),
-    'game_status',       (select game_status from public.event_settings where id = 1),
+    'tickets_delivered', v_delivered,
+    'winners_confirmed', v_delivered,
+    'prize_cap',         v_set.prize_cap,
+    'cap_reached',       (v_delivered >= v_set.prize_cap),
+    'game_status',       v_set.game_status,
     'last_stamp_at',     (select max(created_at) from public.stamps),
     'tokens', jsonb_build_object(
       'generated', (select count(*)::int from public.qr_tokens),
       'used',      (select count(*)::int from public.qr_tokens where used_at is not null),
       'expired',   (select count(*)::int from public.qr_tokens where used_at is null and revoked_at is null and expires_at <= now()),
       'revoked',   (select count(*)::int from public.qr_tokens where revoked_at is not null)
+    ),
+    'analytics', jsonb_build_object(
+      'total_visits',    (select count(*)::int from public.site_visits),
+      'unique_visitors', (select count(distinct visitor_id)::int from public.site_visits),
+      'by_source', jsonb_build_object(
+        'instagram', (select count(*)::int from public.site_visits where source = 'instagram'),
+        'whatsapp',  (select count(*)::int from public.site_visits where source = 'whatsapp'),
+        'share',     (select count(*)::int from public.site_visits where source = 'share'),
+        'direct',    (select count(*)::int from public.site_visits where source = 'direct')
+      ),
+      'by_section', jsonb_build_object(
+        'home',        (select count(*)::int from public.site_visits where section = 'home'),
+        'entradas',    (select count(*)::int from public.site_visits where section = 'entradas'),
+        'concursos',   (select count(*)::int from public.site_visits where section = 'concursos'),
+        'stands',      (select count(*)::int from public.site_visits where section = 'stands'),
+        'pasaporte',   (select count(*)::int from public.site_visits where section = 'pasaporte'),
+        'panel_stand', (select count(*)::int from public.site_visits where section = 'panel_stand'),
+        'panel_org',   (select count(*)::int from public.site_visits where section = 'panel_org')
+      )
     )
   );
 end;
@@ -43,20 +70,35 @@ begin
     'stands', (
       select coalesce(jsonb_agg(
         jsonb_build_object(
-          'id', s.id,
-          'number', s.number,
-          'name', s.name,
-          'category', s.category,
-          'contact_name', s.contact_name,
-          'status', s.status,
-          'created_at', s.created_at,
-          'stamps_count', count(st.id)::int,
-          'unique_participants', count(distinct st.participant_id)::int
-        ) order by s.number asc
+          'id', sub.id,
+          'number', sub.number,
+          'name', sub.name,
+          'category', sub.category,
+          'contact_name', sub.contact_name,
+          'status', sub.status,
+          'access_email', 'stand' || lpad(sub.number::text, 2, '0') || '@tokyostreet.com.ar',
+          'access_password', sub.access_password,
+          'created_at', sub.created_at,
+          'stamps_count', sub.stamps_count,
+          'unique_participants', sub.unique_participants
+        ) order by sub.number asc
       ), '[]'::jsonb)
-      from public.stands s
-      left join public.stamps st on st.stand_id = s.id
-      group by s.id
+      from (
+        select
+          s.id,
+          s.number,
+          s.name,
+          s.category,
+          s.contact_name,
+          s.access_password,
+          s.status,
+          s.created_at,
+          count(st.id)::int as stamps_count,
+          count(distinct st.participant_id)::int as unique_participants
+        from public.stands s
+        left join public.stamps st on st.stand_id = s.id
+        group by s.id
+      ) sub
     )
   );
 end;
@@ -80,6 +122,11 @@ begin
   if p_id is null then
     insert into public.stands (number, name, category, contact_name, status)
     values (p_number, trim(p_name), trim(p_category), trim(p_contact_name), coalesce(p_status, 'active'))
+    on conflict (number) do update
+    set name         = excluded.name,
+        category     = coalesce(excluded.category, public.stands.category),
+        contact_name = coalesce(excluded.contact_name, public.stands.contact_name),
+        status       = excluded.status
     returning * into v_res;
     perform _audit('stand_created', 'stand', v_res.id::text);
   else
@@ -170,24 +217,38 @@ begin
     'tokens', (
       select coalesce(jsonb_agg(
         jsonb_build_object(
-          'id', t.id,
-          'stand_id', t.stand_id,
-          'stand_number', s.number,
-          'stand_name', s.name,
-          'created_at', t.created_at,
-          'expires_at', t.expires_at,
-          'used_at', t.used_at,
-          'revoked_at', t.revoked_at,
-          'revoked_reason', t.revoked_reason,
-          'status', public._token_status(t.used_at, t.revoked_at, t.expires_at)
-        ) order by t.created_at desc
+          'id', sub.id,
+          'stand_id', sub.stand_id,
+          'stand_number', sub.stand_number,
+          'stand_name', sub.stand_name,
+          'created_at', sub.created_at,
+          'expires_at', sub.expires_at,
+          'used_at', sub.used_at,
+          'revoked_at', sub.revoked_at,
+          'revoked_reason', sub.revoked_reason,
+          'status', sub.status
+        ) order by sub.created_at desc
       ), '[]'::jsonb)
-      from public.qr_tokens t
-      join public.stands s on s.id = t.stand_id
-      where (p_stand_id is null or t.stand_id = p_stand_id)
-        and (p_status is null or public._token_status(t.used_at, t.revoked_at, t.expires_at) = p_status)
-      limit coalesce(p_limit, 50)
-      offset coalesce(p_offset, 0)
+      from (
+        select
+          t.id,
+          t.stand_id,
+          s.number as stand_number,
+          s.name as stand_name,
+          t.created_at,
+          t.expires_at,
+          t.used_at,
+          t.revoked_at,
+          t.revoked_reason,
+          public._token_status(t.used_at, t.revoked_at, t.expires_at) as status
+        from public.qr_tokens t
+        join public.stands s on s.id = t.stand_id
+        where (p_stand_id is null or t.stand_id = p_stand_id)
+          and (p_status is null or public._token_status(t.used_at, t.revoked_at, t.expires_at) = p_status)
+        order by t.created_at desc
+        limit coalesce(p_limit, 50)
+        offset coalesce(p_offset, 0)
+      ) sub
     )
   );
 end;
@@ -210,7 +271,7 @@ $$;
 
 -- 8. Listado de ganadores con DNI enmascarado y WhatsApp para contacto/CSV
 create or replace function public.org_list_winners(
-  p_limit int default 50,
+  p_limit int default 200,
   p_offset int default 0
 ) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
@@ -222,29 +283,42 @@ begin
     'winners', (
       select coalesce(jsonb_agg(
         jsonb_build_object(
-          'id', w.id,
-          'position', w.position,
-          'ticket_code', w.ticket_code,
-          'status', w.status,
-          'created_at', w.created_at,
-          'delivered_at', w.delivered_at,
-          'participant_name', p.full_name,
-          'dni_masked', _mask_dni(p.dni),
-          'whatsapp', p.whatsapp
-        ) order by w.position asc
+          'id', sub.id,
+          'position', sub.position,
+          'ticket_code', sub.ticket_code,
+          'status', sub.status,
+          'created_at', sub.created_at,
+          'delivered_at', sub.delivered_at,
+          'participant_name', sub.participant_name,
+          'dni_masked', sub.dni_masked,
+          'whatsapp', sub.whatsapp
+        ) order by sub.position asc
       ), '[]'::jsonb)
-      from public.winners w
-      join public.participants p on p.id = w.participant_id
-      limit coalesce(p_limit, 50)
-      offset coalesce(p_offset, 0)
+      from (
+        select
+          w.id,
+          w.position,
+          w.ticket_code,
+          w.status,
+          w.created_at,
+          w.delivered_at,
+          p.full_name as participant_name,
+          _mask_dni(p.dni) as dni_masked,
+          p.whatsapp
+        from public.winners w
+        join public.participants p on p.id = w.participant_id
+        order by w.position asc
+        limit coalesce(p_limit, 200)
+        offset coalesce(p_offset, 0)
+      ) sub
     )
   );
 end;
 $$;
 
--- 9. Verificación de ticket en Mesa 70 (revela DNI completo y registra auditoría)
+-- 9. Verificación de ticket en Mesa de Organización (revela DNI completo y registra auditoría)
 create or replace function public.org_verify_ticket(p_code text) returns jsonb
-language plpgsql stable security definer set search_path = public as $$
+language plpgsql security definer set search_path = public as $$
 declare
   v_w public.winners;
   v_p public.participants;
@@ -275,13 +349,27 @@ begin
 end;
 $$;
 
--- 10. Marcado atómico de premio entregado en Mesa 70 (una sola vez)
+-- 10. Marcado atómico de ganador validado en Mesa de Organización + cierre automático al llegar al cupo
 create or replace function public.org_mark_delivered(p_code text) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
-  v_w public.winners;
+  v_w            public.winners;
+  v_set          public.event_settings;
+  v_delivered    int;
+  v_auto_closed  boolean := false;
 begin
   perform public._require_org();
+
+  select * into v_set from public.event_settings where id = 1 for update;
+  select count(*)::int into v_delivered from public.winners where status = 'delivered';
+
+  if v_delivered >= v_set.prize_cap then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'prize_cap_reached',
+      'message', 'Ya se completó el cupo máximo de ganadores confirmados.'
+    );
+  end if;
 
   update public.winners
   set status = 'delivered', delivered_at = now(), delivered_by = auth.uid()
@@ -295,8 +383,40 @@ begin
     return jsonb_build_object('ok', false, 'error', 'ticket_not_found');
   end if;
 
-  perform _audit('prize_delivered', 'winner', v_w.ticket_code);
-  return jsonb_build_object('ok', true, 'ticket_code', v_w.ticket_code, 'delivered_at', v_w.delivered_at);
+  v_delivered := v_delivered + 1;
+
+  -- Si al validar este ticket se alcanza el límite X de ganadores, cerrar el juego automáticamente
+  if v_delivered >= v_set.prize_cap then
+    update public.event_settings
+    set game_status = 'closed', updated_at = now(), updated_by = auth.uid()
+    where id = 1
+    returning * into v_set;
+
+    update public.qr_tokens
+    set revoked_at = now(), revoked_reason = 'org'
+    where used_at is null and revoked_at is null;
+
+    delete from public.numeric_codes where used_at is null;
+
+    v_auto_closed := true;
+    perform _audit('game_auto_closed_cap_reached', 'event_settings', '1',
+      jsonb_build_object('winners_confirmed', v_delivered, 'prize_cap', v_set.prize_cap)
+    );
+  end if;
+
+  perform _audit('prize_delivered', 'winner', v_w.ticket_code,
+    jsonb_build_object('winners_confirmed', v_delivered, 'prize_cap', v_set.prize_cap, 'auto_closed', v_auto_closed)
+  );
+
+  return jsonb_build_object(
+    'ok', true,
+    'ticket_code', v_w.ticket_code,
+    'delivered_at', v_w.delivered_at,
+    'winners_confirmed', v_delivered,
+    'prize_cap', v_set.prize_cap,
+    'auto_closed', v_auto_closed,
+    'game_status', v_set.game_status
+  );
 end;
 $$;
 
@@ -310,19 +430,43 @@ create or replace function public.org_update_settings(
 ) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
-  v_set           public.event_settings;
-  v_winners_count int;
+  v_set            public.event_settings;
+  v_delivered_cnt  int;
+  v_target_cap     int;
+  v_target_status  public.game_status;
 begin
   perform public._require_org();
 
-  select count(*) into v_winners_count from public.winners;
-  if p_prize_cap is not null and p_prize_cap < v_winners_count then
-    return jsonb_build_object('ok', false, 'error', 'cap_below_issued_tickets');
+  select * into v_set from public.event_settings where id = 1 for update;
+  select count(*)::int into v_delivered_cnt from public.winners where status = 'delivered';
+
+  if p_prize_cap is not null and p_prize_cap < v_delivered_cnt then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'cap_below_issued_tickets',
+      'message', 'El cupo no puede ser menor a los ganadores ya validados/entregados (' || v_delivered_cnt || ').'
+    );
+  end if;
+
+  v_target_cap := coalesce(p_prize_cap, v_set.prize_cap);
+  v_target_status := coalesce(p_game_status, v_set.game_status);
+
+  -- Si el nuevo cupo ya fue alcanzado por los ganadores validados, cerrar automáticamente
+  if v_delivered_cnt >= v_target_cap then
+    v_target_status := 'closed';
+  end if;
+
+  if v_target_status = 'closed' then
+    update public.qr_tokens
+    set revoked_at = now(), revoked_reason = 'org'
+    where used_at is null and revoked_at is null;
+
+    delete from public.numeric_codes where used_at is null;
   end if;
 
   update public.event_settings
-  set prize_cap        = coalesce(p_prize_cap, prize_cap),
-      game_status      = coalesce(p_game_status, game_status),
+  set prize_cap        = v_target_cap,
+      game_status      = v_target_status,
       qr_ttl_seconds   = coalesce(p_qr_ttl_seconds, qr_ttl_seconds),
       code_ttl_seconds = coalesce(p_code_ttl_seconds, code_ttl_seconds),
       stamps_target    = coalesce(p_stamps_target, stamps_target),
