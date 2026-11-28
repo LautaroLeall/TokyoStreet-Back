@@ -3,13 +3,13 @@
 // ==============================================================================
 // Descripción:
 //   1. Verifica que el usuario autenticado tenga rol 'org' en public.staff_roles.
-//   2. Permite crear en lote (hasta 70 cuentas), restablecer contraseña o revocar
-//      acceso de los usuarios de stands usando SUPABASE_SERVICE_ROLE_KEY.
-//   3. Devuelve por única vez las credenciales generadas para descarga CSV o
-//      impresión de tarjetas A6 de feriantes.
+//   2. Crea, actualiza o revoca credenciales de usuarios de stands (/stand)
+//      usando SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY.
+//   3. Sincroniza stands.access_password (solo legible por 'org' vía org_list_stands)
+//      para que la organización pueda copiar el acceso completo cuando lo necesite.
 // ==============================================================================
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -18,8 +18,15 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-function generateReadablePassword(length = 10): string {
-  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+function jsonResponse(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function generateReadablePassword(length = 8): string {
+  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
   const bytes = new Uint8Array(length);
   crypto.getRandomValues(bytes);
   let out = "TS3-";
@@ -36,17 +43,14 @@ Deno.serve(async (req: Request) => {
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const serviceRoleKey =
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
+      Deno.env.get("SUPABASE_SECRET_KEY") ??
+      "";
     const authHeader = req.headers.get("Authorization") ?? "";
 
     if (!supabaseUrl || !serviceRoleKey) {
-      return new Response(
-        JSON.stringify({ ok: false, error: "missing_env_vars" }),
-        {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        },
-      );
+      return jsonResponse({ ok: false, error: "missing_env_vars" }, 500);
     }
 
     const adminClient = createClient(supabaseUrl, serviceRoleKey, {
@@ -56,25 +60,13 @@ Deno.serve(async (req: Request) => {
     // 1. Validar identidad del invocador mediante su JWT
     const token = authHeader.replace(/^Bearer\s+/i, "").trim();
     if (!token) {
-      return new Response(
-        JSON.stringify({ ok: false, error: "unauthorized" }),
-        {
-          status: 401,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        },
-      );
+      return jsonResponse({ ok: false, error: "unauthorized" }, 401);
     }
 
     const { data: userData, error: userErr } =
       await adminClient.auth.getUser(token);
     if (userErr || !userData?.user) {
-      return new Response(
-        JSON.stringify({ ok: false, error: "invalid_token" }),
-        {
-          status: 401,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        },
-      );
+      return jsonResponse({ ok: false, error: "invalid_token" }, 401);
     }
 
     const callerId = userData.user.id;
@@ -86,14 +78,19 @@ Deno.serve(async (req: Request) => {
       .eq("user_id", callerId)
       .maybeSingle();
 
-    if (roleErr || roleRow?.role !== "org") {
-      return new Response(
-        JSON.stringify({ ok: false, error: "forbidden_org_only" }),
+    if (roleErr) {
+      return jsonResponse(
         {
-          status: 403,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          ok: false,
+          error: "role_query_failed",
+          message: roleErr.message,
         },
+        500,
       );
+    }
+
+    if (roleRow?.role !== "org") {
+      return jsonResponse({ ok: false, error: "forbidden_org_only" }, 403);
     }
 
     // 3. Procesar solicitud
@@ -101,27 +98,38 @@ Deno.serve(async (req: Request) => {
     const action = body.action || "provision_batch";
     const standNumbers: number[] = Array.isArray(body.stand_numbers)
       ? body.stand_numbers
+          .map((n: unknown) => Number(n))
+          .filter((n: number) => Number.isFinite(n) && n >= 1)
       : [];
+    const onlyActive = body.only_active !== false;
+    const customPassword =
+      typeof body.custom_password === "string" &&
+      body.custom_password.trim().length >= 6
+        ? body.custom_password.trim()
+        : null;
 
-    // Obtener stands objetivo (límite contractual: hasta 70 puestos)
+    // Obtener stands objetivo (soporta hasta 500 stands)
     let standsQuery = adminClient
       .from("stands")
       .select("id, number, name, category, status")
       .order("number", { ascending: true })
-      .limit(70);
+      .limit(500);
 
     if (standNumbers.length > 0) {
       standsQuery = standsQuery.in("number", standNumbers);
+    } else if (onlyActive) {
+      standsQuery = standsQuery.eq("status", "active");
     }
 
     const { data: stands, error: standsErr } = await standsQuery;
     if (standsErr || !stands) {
-      return new Response(
-        JSON.stringify({ ok: false, error: "stands_query_failed" }),
+      return jsonResponse(
         {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          ok: false,
+          error: "stands_query_failed",
+          message: standsErr?.message,
         },
+        500,
       );
     }
 
@@ -139,15 +147,10 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === "revoke_access" && body.stand_id) {
-      const targetUserId = standToUserMap.get(Number(body.stand_id));
+      const targetStandId = Number(body.stand_id);
+      const targetUserId = standToUserMap.get(targetStandId);
       if (!targetUserId) {
-        return new Response(
-          JSON.stringify({ ok: false, error: "stand_user_not_found" }),
-          {
-            status: 404,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          },
-        );
+        return jsonResponse({ ok: false, error: "stand_user_not_found" }, 404);
       }
 
       await adminClient.auth.admin.updateUserById(targetUserId, {
@@ -155,23 +158,33 @@ Deno.serve(async (req: Request) => {
         password: generateReadablePassword(16),
       });
 
+      await adminClient
+        .from("stands")
+        .update({ access_password: null })
+        .eq("id", targetStandId);
+
       await adminClient.from("audit_log").insert({
         actor: callerId,
         action: "stand_user_revoked",
         entity: "stand",
-        entity_id: String(body.stand_id),
+        entity_id: String(targetStandId),
       });
 
-      return new Response(
-        JSON.stringify({ ok: true, stand_id: body.stand_id, revoked: true }),
-        {
-          status: 200,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        },
-      );
+      return jsonResponse({ ok: true, stand_id: targetStandId, revoked: true });
     }
 
-    // Acción por defecto: provision_batch o reset_password
+    // Cargar índice de usuarios existentes por email para recuperar si faltaba vínculo en staff_roles
+    const emailToUserId = new Map<string, string>();
+    const { data: listedUsers } = await adminClient.auth.admin.listUsers({
+      page: 1,
+      perPage: 1000,
+    });
+    for (const u of listedUsers?.users ?? []) {
+      if (u.email) {
+        emailToUserId.set(u.email.toLowerCase(), u.id);
+      }
+    }
+
     const credentials: Array<{
       stand_id: number;
       stand_number: number;
@@ -185,8 +198,9 @@ Deno.serve(async (req: Request) => {
     for (const stand of stands) {
       const padded = String(stand.number).padStart(2, "0");
       const email = `stand${padded}@tokyostreet.com.ar`;
-      const password = generateReadablePassword(8);
-      const existingUserId = standToUserMap.get(stand.id);
+      const password = customPassword || generateReadablePassword(8);
+      const existingUserId =
+        standToUserMap.get(stand.id) || emailToUserId.get(email.toLowerCase());
 
       if (existingUserId) {
         const { error: updErr } = await adminClient.auth.admin.updateUserById(
@@ -196,9 +210,25 @@ Deno.serve(async (req: Request) => {
             password,
             email_confirm: true,
             ban_duration: "none",
+            user_metadata: {
+              stand_id: stand.id,
+              stand_number: stand.number,
+              stand_name: stand.name,
+            },
           },
         );
         if (updErr) continue;
+
+        await adminClient.from("staff_roles").upsert({
+          user_id: existingUserId,
+          role: "stand",
+          stand_id: stand.id,
+        });
+
+        await adminClient
+          .from("stands")
+          .update({ access_password: password })
+          .eq("id", stand.id);
 
         credentials.push({
           stand_id: stand.id,
@@ -230,6 +260,11 @@ Deno.serve(async (req: Request) => {
           stand_id: stand.id,
         });
 
+        await adminClient
+          .from("stands")
+          .update({ access_password: password })
+          .eq("id", stand.id);
+
         credentials.push({
           stand_id: stand.id,
           stand_number: stand.number,
@@ -250,28 +285,19 @@ Deno.serve(async (req: Request) => {
       detail: { count: credentials.length },
     });
 
-    return new Response(
-      JSON.stringify({
-        ok: true,
-        count: credentials.length,
-        credentials,
-      }),
-      {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      },
-    );
+    return jsonResponse({
+      ok: true,
+      count: credentials.length,
+      credentials,
+    });
   } catch (err) {
-    return new Response(
-      JSON.stringify({
+    return jsonResponse(
+      {
         ok: false,
         error: "internal_error",
         message: err instanceof Error ? err.message : "Error inesperado",
-      }),
-      {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
       },
+      500,
     );
   }
 });
