@@ -33,11 +33,19 @@ alter table public.winners force row level security;
 alter table public.attempts enable row level security;
 alter table public.attempts force row level security;
 
+alter table public.site_visits enable row level security;
+alter table public.site_visits force row level security;
+
 alter table public.audit_log enable row level security;
 alter table public.audit_log force row level security;
 
--- 2. Revocar mutaciones directas por REST a roles cliente
-revoke insert, update, delete on all tables in schema public from anon, authenticated;
+-- 2. Permisos explícitos para service_role (Edge Functions) y revocación de acceso directo a clientes
+grant usage on schema public to service_role;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+grant execute on all functions in schema public to service_role;
+
+revoke all on all tables in schema public from anon, authenticated;
 revoke all on all sequences in schema public from anon, authenticated;
 
 -- 3. Políticas RLS de defensa en profundidad (lectura selectiva por rol)
@@ -48,9 +56,10 @@ create policy "event_settings_read_public"
   using (true);
 
 drop policy if exists "stands_read_active_or_org" on public.stands;
-create policy "stands_read_active_or_org"
-  on public.stands for select to anon, authenticated
-  using (status = 'active' or public.is_org());
+drop policy if exists "stands_read_org_only" on public.stands;
+create policy "stands_read_org_only"
+  on public.stands for select to authenticated
+  using (public.is_org());
 
 drop policy if exists "staff_roles_read_self_or_org" on public.staff_roles;
 create policy "staff_roles_read_self_or_org"
@@ -110,6 +119,11 @@ create policy "audit_log_read_org_only"
   on public.audit_log for select to authenticated
   using (public.is_org());
 
+drop policy if exists "site_visits_read_org_only" on public.site_visits;
+create policy "site_visits_read_org_only"
+  on public.site_visits for select to authenticated
+  using (public.is_org());
+
 -- 4. Permisos de Ejecución de Funciones (RPC Grants)
 
 revoke execute on all functions in schema public from public;
@@ -127,6 +141,7 @@ revoke execute on function public._progress(uuid) from anon, authenticated;
 revoke execute on function public._credit_stamp(uuid, int, uuid, text) from anon, authenticated;
 
 -- RPCs Públicas y de Participante (/pasaporte y /s/:token)
+grant execute on function public.track_site_visit to anon, authenticated;
 grant execute on function public.get_public_status to anon, authenticated;
 grant execute on function public.recover_session to anon, authenticated;
 grant execute on function public.register_participant to authenticated;

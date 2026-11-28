@@ -123,18 +123,55 @@ $$;
 -- 2. FUNCIONES PÚBLICAS Y DE PARTICIPANTE (/pasaporte)
 -- ------------------------------------------------------------------------------
 
--- Estado público del juego y reloj oficial del servidor
+-- Registro en tiempo real de cada ingreso o vista de sección (Landing, Pasaporte, Stand, Org)
+create or replace function public.track_site_visit(
+  p_visitor_id text,
+  p_source text default 'direct',
+  p_section text default 'home'
+) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  v_visitor text := left(trim(coalesce(p_visitor_id, 'anon')), 64);
+  v_source  text := lower(trim(coalesce(p_source, 'direct')));
+  v_section text := lower(trim(coalesce(p_section, 'home')));
+begin
+  if v_source not in ('instagram', 'whatsapp', 'share', 'direct') then
+    v_source := 'direct';
+  end if;
+
+  if v_section not in ('home', 'entradas', 'concursos', 'stands', 'invitados', 'pasaporte', 'panel_stand', 'panel_org') then
+    v_section := 'home';
+  end if;
+
+  insert into public.site_visits (visitor_id, source, section)
+  values (v_visitor, v_source, v_section);
+
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+-- Estado público del juego, cupo de ganadores confirmados y reloj oficial del servidor
 create or replace function public.get_public_status() returns jsonb
 language plpgsql stable security definer set search_path = public as $$
 declare
-  v_set public.event_settings;
+  v_set       public.event_settings;
+  v_confirmed int;
+  v_pending   int;
 begin
   select * into v_set from public.event_settings where id = 1;
+  select count(*)::int into v_confirmed from public.winners where status = 'delivered';
+  select count(*)::int into v_pending from public.winners where status = 'pending';
+
   return jsonb_build_object(
     'ok', true,
     'game_status', v_set.game_status,
     'stamps_target', v_set.stamps_target,
     'prize_cap', v_set.prize_cap,
+    'awarded_prizes', v_confirmed,
+    'winners_confirmed', v_confirmed,
+    'winners_pending', v_pending,
+    'remaining_prizes', greatest(0, v_set.prize_cap - v_confirmed),
+    'cap_reached', (v_confirmed >= v_set.prize_cap),
     'qr_ttl_seconds', v_set.qr_ttl_seconds,
     'code_ttl_seconds', v_set.code_ttl_seconds,
     'privacy_version', v_set.privacy_version,
@@ -180,17 +217,20 @@ begin
   end if;
 
   v_name_clean := trim(regexp_replace(coalesce(p_full_name, ''), '\s+', ' ', 'g'));
-  if char_length(v_name_clean) < 3 or char_length(v_name_clean) > 80 then
+  if char_length(v_name_clean) < 3 or char_length(v_name_clean) > 80 or array_length(regexp_split_to_array(v_name_clean, '\s+'), 1) < 2 then
     return jsonb_build_object('ok', false, 'error', 'invalid_name');
   end if;
 
   v_dni_clean := regexp_replace(coalesce(p_dni, ''), '\D', '', 'g');
-  if not (v_dni_clean ~ '^[0-9]{7,9}$') then
+  if not (v_dni_clean ~ '^[0-9]{7,9}$')
+     or v_dni_clean::bigint < 1000000
+     or v_dni_clean ~ '^(\d)\1+$'
+     or v_dni_clean in ('1234567', '12345678', '87654321') then
     return jsonb_build_object('ok', false, 'error', 'invalid_dni');
   end if;
 
   v_wa_clean := trim(coalesce(p_whatsapp, ''));
-  if char_length(regexp_replace(v_wa_clean, '\D', '', 'g')) < 8 then
+  if char_length(regexp_replace(v_wa_clean, '\D', '', 'g')) < 10 then
     return jsonb_build_object('ok', false, 'error', 'invalid_whatsapp');
   end if;
 
@@ -257,21 +297,35 @@ begin
 end;
 $$;
 
--- Obtiene la libreta y sellos acreditados del participante actual
+-- Obtiene la libreta, sellos acreditados y estado global en tiempo real del evento
 create or replace function public.get_my_passport() returns jsonb
 language plpgsql stable security definer set search_path = public as $$
 declare
-  v_uid    uuid := auth.uid();
-  v_p      public.participants;
-  v_stamps jsonb;
+  v_uid       uuid := auth.uid();
+  v_p         public.participants;
+  v_set       public.event_settings;
+  v_confirmed int;
+  v_stamps    jsonb;
 begin
   if v_uid is null then
     return jsonb_build_object('ok', false, 'error', 'unauthenticated');
   end if;
 
+  select * into v_set from public.event_settings where id = 1;
+  select count(*)::int into v_confirmed from public.winners where status = 'delivered';
+
   select * into v_p from public.participants where auth_user_id = v_uid;
   if not found then
-    return jsonb_build_object('ok', false, 'error', 'not_registered');
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'not_registered',
+      'game_status', v_set.game_status,
+      'prize_cap', v_set.prize_cap,
+      'winners_confirmed', v_confirmed,
+      'remaining_prizes', greatest(0, v_set.prize_cap - v_confirmed),
+      'cap_reached', (v_confirmed >= v_set.prize_cap),
+      'stamps_target', v_set.stamps_target
+    );
   end if;
 
   select coalesce(jsonb_agg(
@@ -297,20 +351,27 @@ begin
       'dni_masked', _mask_dni(v_p.dni),
       'whatsapp', v_p.whatsapp
     ),
-    'stamps', v_stamps
+    'stamps', v_stamps,
+    'game_status', v_set.game_status,
+    'prize_cap', v_set.prize_cap,
+    'winners_confirmed', v_confirmed,
+    'remaining_prizes', greatest(0, v_set.prize_cap - v_confirmed),
+    'cap_reached', (v_confirmed >= v_set.prize_cap)
   ) || _progress(v_p.id);
 end;
 $$;
 
--- Generación de código numérico temporal de 6 dígitos (contingencia sin cámara)
+-- Generación de código numérico temporal de 6 dígitos (bloqueado si ya completó 15 sellos o se agotó el cupo)
 create or replace function public.participant_generate_code() returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
-  v_uid  uuid := auth.uid();
-  v_p    public.participants;
-  v_set  public.event_settings;
-  v_code text;
-  v_exp  timestamptz;
+  v_uid       uuid := auth.uid();
+  v_p         public.participants;
+  v_set       public.event_settings;
+  v_confirmed int;
+  v_count     int;
+  v_code      text;
+  v_exp       timestamptz;
 begin
   if v_uid is null then
     raise exception 'forbidden' using errcode = '42501';
@@ -322,21 +383,33 @@ begin
   end if;
 
   select * into v_set from public.event_settings where id = 1;
+  select count(*)::int into v_confirmed from public.winners where status = 'delivered';
+
+  if v_confirmed >= v_set.prize_cap then
+    return jsonb_build_object('ok', false, 'error', 'prize_cap_reached');
+  end if;
+
   if v_set.game_status <> 'open' then
     return jsonb_build_object('ok', false, 'error', 'game_not_open');
+  end if;
+
+  select count(*)::int into v_count from public.stamps where participant_id = v_p.id;
+  if v_p.completed_at is not null or v_count >= v_set.stamps_target then
+    return jsonb_build_object('ok', false, 'error', 'passport_already_complete');
   end if;
 
   delete from public.numeric_codes where participant_id = v_p.id and used_at is null;
   v_exp := now() + make_interval(secs => v_set.code_ttl_seconds);
 
-  for i in 1..5 loop
+  for i in 1..10 loop
     v_code := lpad(floor(random() * 1000000)::text, 6, '0');
+    continue when v_code ~ '^(\d)\1+$';
     begin
       insert into public.numeric_codes (code, participant_id, expires_at)
       values (v_code, v_p.id, v_exp);
       exit;
     exception when unique_violation then
-      if i = 5 then
+      if i = 10 then
         return jsonb_build_object('ok', false, 'error', 'server_busy');
       end if;
     end;
