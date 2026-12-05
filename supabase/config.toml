@@ -37,3 +37,8 @@ enable_signup = false
 double_confirm_changes = true
 enable_confirmations = false
 min_password_length = 6
+
+# Las claves JWT ES256 modernas se validan internamente dentro de la Edge Function
+# vía adminClient.auth.getUser(token) + verificación estricta de rol 'org' en staff_roles.
+[functions.admin-create-stand-users]
+verify_jwt = false
